@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Connector, EndRef, Point, SceneObject, Shape, Text, newObjectId } from '../lib/protocol';
+import { Connector, Point, SceneObject, Shape, Text, newObjectId } from '../lib/protocol';
 import { Tool } from '../lib/tools';
 import { Peer } from '../lib/useDraw';
 
