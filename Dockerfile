@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 go build -o /out/gateway ./cmd/gateway
 
 # 3) Minimal runtime image with the binary + built UI, run as a non-root user.
 #    (busybox wget, already in alpine, serves the healthcheck.)
-FROM alpine:3.23
+FROM alpine:3.24
 WORKDIR /app
 RUN adduser -D -H -u 10001 draw
 COPY --from=build /out/gateway /app/gateway
