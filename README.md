@@ -69,6 +69,7 @@ Results and the bottleneck analysis are in [loadtest/RESULTS.md](loadtest/RESULT
 - **Edits are small JSON ops:** `add` carries a whole object with its id, `erase` carries ids, `clear` wipes the board. The relay never parses them. Clients upsert by id, so replaying an `add` twice never creates a copy, and a move is just a new `add` for the same id.
 - **Postgres keeps the op log, off the hot path.** The receiving node queues the op and a background writer batch-inserts every 200 ms or 500 ops. A new client replays the board's log in order ([internal/store/postgres.go](internal/store/postgres.go)). Cursors are never stored.
 - **Two transports.** Live drawing uses raw WebSocket. Listing, creating, and deleting boards use a small GraphQL API at `/graphql`, built as a federation subgraph.
+- **Shutdown loses nothing already received.** On SIGTERM a node stops accepting requests, closes sockets with "going away" so clients reconnect to another node, and flushes its Postgres queue. In a test that sent 250 ops to one node and stopped it at once, a fresh client on the other node replayed all 250 (origin/main before this change: 0).
 
 More detail: [ARCHITECTURE.md](ARCHITECTURE.md) (diagram and state model), [DECISIONS.md](DECISIONS.md) (the trade-offs), [GRAPHQL.md](GRAPHQL.md) (the control plane), [DESIGN.md](DESIGN.md) (the UI design system).
 
@@ -76,7 +77,7 @@ More detail: [ARCHITECTURE.md](ARCHITECTURE.md) (diagram and state model), [DECI
 
 - **Concurrent edits to the same object** are not merged. Each client keeps whichever version arrived last, so two people moving one shape at the same moment on different nodes can briefly see different results until a reload. Per-object conflict resolution is the next planned step.
 - **Delivery is best effort.** A client whose send buffer is full misses frames, and the Postgres writer drops ops if its queue fills. This keeps one slow client from stalling a board, at the cost of possible gaps.
-- **No accounts.** Anyone with a board link can draw on it, and the GraphQL API can delete boards. WebSocket origins are not checked.
+- **No accounts.** Anyone with a board link can draw on it or clear it. The server limits the damage one client can do (origin check, message size and shape checks, per-connection rate limits, a per-IP connection cap, and an admin token for deleting boards); see [SECURITY.md](SECURITY.md). Rate limits are kept per node, so N nodes allow N times the budget.
 - **No snapshots yet.** A late joiner replays the full op log, including every past version of a moved object.
 
 ## License

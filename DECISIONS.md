@@ -4,8 +4,9 @@ Short records of the tradeoffs that actually shaped Draw.
 
 ## ADR 1: The hub is a content-agnostic byte relay
 
-**Decision:** the gateway moves opaque payloads between clients on a board and never parses
-the drawing protocol.
+**Decision:** the gateway moves opaque payloads between clients on a board. Fan-out never
+parses the drawing protocol. (Since ADR 6, each inbound message is decoded once at the edge
+to validate it; what goes onto Redis and to peers is still the original bytes.)
 
 **Why:** the fan-out is the hot path. Keeping it a plain "deliver these bytes to this board"
 means (a) the CPU cost per message is buffer copies, not JSON parsing, and (b) swapping
@@ -71,3 +72,21 @@ restores it). The origin node is the only one that records (remote copies arrive
 broadcaster, which doesn't persist), so each op is stored at most once, never twice. Cursors are presence, not
 history, so they're never written. Compaction (folding the op log into periodic snapshots) is the
 next optimization once boards get long. The interface already hides it from callers.
+
+## ADR 6: Validate and rate limit at the edge, drop instead of disconnect
+
+**Decision:** before a node relays or records an inbound WebSocket message, it checks the
+message (known type, string lengths, stroke points, erase ids, 512 KiB max) and charges it
+to one of two per-connection token buckets: one for cursors, one for board edits, so a flood
+of cursor moves can never cost a real edit its place. A message that fails either check is
+dropped and counted, and the socket stays open. Board creation is limited per client IP,
+and deleting a board needs an admin token.
+
+**Why:** Draw has no accounts, so the server is the only place to stop one client from
+bloating the op log or flooding a board. Decoding each message once costs some CPU on the
+hot path, which ADR 1 avoided; the load-test numbers in `loadtest/RESULTS.md` were measured
+before this change. Dropping instead of disconnecting matches ADR 2: a well-behaved client
+that briefly bursts loses a few frames, not its session. The limits live in memory on each
+node, so with N nodes a client that spreads its traffic gets N times the budget. A shared
+limit (in Redis) would close that gap at the cost of a round trip per check.
+

@@ -84,6 +84,10 @@ Built:
   system (see [DESIGN.md](DESIGN.md))
 - One-command production deploy: the whole stack on one host behind Caddy with automatic
   HTTPS (see [`deploy/prod`](deploy/prod))
+- Abuse limits and graceful shutdown: origin allowlist, message validation, per-connection
+  rate limits, per-IP connection cap, admin-only board deletion, and a SIGTERM path that
+  flushes the Postgres queue (see [SECURITY.md](SECURITY.md) and ADR 6 in
+  [DECISIONS.md](DECISIONS.md))
 
 Not built yet:
 

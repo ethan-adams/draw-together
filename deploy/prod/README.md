@@ -17,8 +17,8 @@ curl -fsSL https://raw.githubusercontent.com/ethan-adams/draw-together/main/depl
 ```
 
 That installs Docker, turns on a firewall (SSH + web only) and automatic
-security updates, clones the repo, generates a database password, and starts the
-stack. Point `board.example.com`'s DNS (an A record) at the server's IP first so
+security updates, clones the repo, generates a database password and an admin
+token, and starts the stack. Point `board.example.com`'s DNS (an A record) at the server's IP first so
 Caddy can get a certificate on start. Give it ~30s, then open the URL.
 
 ## Manual, step by step
@@ -29,7 +29,7 @@ On any host with Docker + the Compose plugin:
 git clone https://github.com/ethan-adams/draw-together.git
 cd draw-together/deploy/prod
 cp .env.example .env
-# edit .env: set DRAW_DOMAIN and a strong POSTGRES_PASSWORD
+# edit .env: set DRAW_DOMAIN, a strong POSTGRES_PASSWORD, and (optional) ADMIN_TOKEN
 docker compose --env-file .env up -d --build
 ```
 
@@ -44,6 +44,14 @@ cd deploy/prod && docker compose --env-file .env up -d --build
 
 Boards survive updates and reboots: Postgres and Caddy's certificates live in
 named Docker volumes, and every service restarts on its own.
+
+## Production settings
+
+The compose file runs the gateways with `DRAW_ENV=production` (no GraphQL
+introspection or playground), `TRUST_PROXY=true` (per-IP limits read the
+address Caddy forwards), `ALLOWED_ORIGINS=https://$DRAW_DOMAIN`, and at most 50
+sockets per client IP. `ADMIN_TOKEN` from `.env` guards `deleteBoard`; leave it
+empty and nobody can delete boards. See [SECURITY.md](../../SECURITY.md).
 
 ## What's running
 

@@ -61,6 +61,16 @@ cards, calls `createBoard` when you name one, and calls `deleteBoard` from
 each card's delete button. Open a board and the drawing
 switches to the WebSocket hot path.
 
+## Guards
+
+- `deleteBoard` needs `Authorization: Bearer <ADMIN_TOKEN>`. With no `ADMIN_TOKEN`
+  set, nobody can delete. The lobby shows delete buttons only in a browser where
+  the owner saved the token (`localStorage.setItem('draw-admin-token', '<token>')`).
+- `createBoard` takes a 1 to 80 character title and is limited per client IP
+  (5, then 1 a minute, per node).
+- With `DRAW_ENV=production`, introspection (including the federation
+  `_service` field) and the playground are off.
+
 ## How it's wired
 
 - The schema is served by a **[gqlgen](https://gqlgen.com) subgraph** that lives
