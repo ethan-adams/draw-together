@@ -1,95 +1,83 @@
 # Draw
 
-A real-time collaborative **diagram canvas** built to scale **horizontally**: sketch
-shapes, connectors, and freehand ink on a shared, infinite board. Any number of
-stateless gateway nodes serve it, so an edit made on one node reaches everyone on
-every other node.
+Draw is a real-time, multiplayer diagram canvas: shapes, connectors, text, and freehand ink on a shared board, with live cursors. It runs on any number of stateless Go gateway nodes that share boards through Redis and Postgres, so people on different nodes still draw on the same board.
+
+**Live demo:** [draw.ethanadams.dev](https://draw.ethanadams.dev) (two gateway nodes behind Caddy on one small server). Open a board in two windows to see it sync.
 
 ![Draw: connecting two labeled shapes, then dragging one around while the connector stays attached and follows](docs/demo.gif)
 
-**Measured on a local 3-node `kind` cluster (a single 2-CPU VM, $0 cloud):** 500 concurrent
-WebSocket clients held at **p95 34 ms · p99 66 ms broadcast latency, zero errors**. The gateway
-accepts **3,000 concurrent connections with zero connection errors**; latency then grows as the
-2-CPU VM saturates. Fan-out is CPU-bound, and the stateless design scales out with more cores.
-Full method, numbers, and bottleneck analysis: **[loadtest/RESULTS.md](loadtest/RESULTS.md)**.
+**Measured** on a local 3-node `kind` cluster running on one 2-CPU VM: 500 concurrent WebSocket clients at p95 34 ms and p99 66 ms broadcast latency with zero errors. At 3,000 clients there were still zero connection errors, but p95 latency rose to about 1.7 s as the VM ran out of CPU. Method and numbers: [loadtest/RESULTS.md](loadtest/RESULTS.md).
 
-## Why it's interesting
+[![CI](https://github.com/ethan-adams/draw-together/actions/workflows/ci.yml/badge.svg)](https://github.com/ethan-adams/draw-together/actions/workflows/ci.yml)
 
-- **Stateless fan-out.** Gateway nodes hold no authoritative state. Membership and
-  cross-node delivery run through Redis pub/sub, so you scale by adding replicas: no
-  sticky sessions, no node is special.
-- **Two transports on purpose.** Raw WebSocket carries the hot path: cursors, shapes,
-  and ink at pointer speed. A GraphQL control plane carries the cold path (list/create
-  boards), served as a **federation subgraph** at `/graphql`, with the lobby as its
-  client ([GRAPHQL.md](GRAPHQL.md)). The [decision doc](DECISIONS.md) explains why the
-  60fps stream does **not** go through GraphQL subscriptions.
-- **Ordered op log, not locking.** Every change is an id'd operation (add an object,
-  erase objects, clear), relayed to peers and appended to a per-board log. A late joiner,
-  on any node, replays that log to reach the exact same board, with no coordinator.
-- **Fast catch-up.** A late joiner replays the board's op log (snapshot compaction is a
-  planned optimization) instead of re-deriving state from scratch.
-- **Designed, not themed.** A small, documented design system: tokens as the single
-  source of truth and a two-material rule (a solid neutral board, one glass material for
-  the floating chrome, kept off the repainting canvas so drawing stays smooth). See
-  **[DESIGN.md](DESIGN.md)**.
+## Run it locally
 
-## Stack
-
-Go (WebSocket gateway) · Redis (pub/sub + presence) · Postgres (op log) ·
-React + TypeScript + Canvas (client) · GraphQL (gqlgen federation subgraph) ·
-Kubernetes on `kind` · k6 (load test).
-
-## Quick start (single node)
-
-Needs Go, Node, and a browser.
+**One node** (needs Go 1.25+ and Node 24):
 
 ```bash
-make dev          # builds the React UI, then serves it + the gateway on :8080
+make dev    # builds the React UI, then serves it and the gateway on :8080
 ```
 
-Open **http://localhost:8080**. The home page is a **lobby** (create or open a board).
-Open a board's URL in a second window to draw together: shapes, connectors, text, ink,
-cursors, and presence all sync live. **Select** a shape and drag it; connectors **bound to
-it follow** (drop a connector end anywhere on a shape to bind it, and drag a selected
-connector's ends to re-route). **Double-click a shape** to label it, or use the **Text**
-tool for free-standing text. Scroll (or two-finger drag) to pan; pinch or **⌘/Ctrl-scroll**
-to zoom; Space-drag pans with any tool. Toggle **light/dark** from the toolbar (it follows
-your OS by default).
+Open http://localhost:8080. The home page is a lobby: create a board, then open its URL in a second window. With no Redis or Postgres configured, the gateway runs on its own and keeps boards in memory.
 
-## See it scale across nodes
-
-Needs Docker. Brings up **two interchangeable gateway nodes + Redis + a load balancer**:
+**Two nodes, Redis, and Postgres** (needs Docker):
 
 ```bash
-docker compose up --build     # http://localhost:8080
+docker compose up --build    # load balancer on :8080, nodes on :8081 and :8082
 ```
 
-Open the URL in two windows. The load balancer round-robins them onto **different nodes**
-(the corner shows `node gw1` / `node gw2`), yet they draw on the **same board**: an edit on
-one node reaches clients on the other through Redis. No sticky sessions, no special node.
-
-Boards are **durable and shared**: refresh, or join late on the other node, and the drawing
-is still there. It's replayed from Postgres. Cursors stay transient (never stored).
-
-Prove both without a browser:
+The load balancer sends each window to `gw1` or `gw2` (the node name shows in the corner), and both see the same board. Boards are stored in Postgres, so a refresh or a late join on the other node replays the drawing. Two scripts check this without a browser:
 
 ```bash
-go run loadtest/xnode_check.go    # live sync crosses nodes
-# PASS: a stroke on node gw1 reached a client on node gw2
-
-go run loadtest/catchup_check.go  # history survives across nodes + reconnect
-# PASS: a stroke drawn on gw1 replayed to a fresh client on gw2
+go run loadtest/xnode_check.go     # PASS: a stroke on node gw1 reached a client on node gw2
+go run loadtest/catchup_check.go   # PASS: a stroke drawn on gw1 replayed to a fresh client on gw2
 ```
 
-## Status
+**Kubernetes on kind** (needs Docker, kind, kubectl): 3 nodes, 3 gateway replicas, Redis, Postgres.
 
-See the [build steps in ARCHITECTURE.md](ARCHITECTURE.md#build-steps).
-Working today: a polished diagram canvas (select/move with connector re-routing,
-shapes, edge-snapping connectors, eraser, infinite zoom/pan, light/dark) in a
-documented [design system](DESIGN.md); a [GraphQL control plane](GRAPHQL.md) with
-a board lobby; multi-node fan-out (Redis); durable cross-node catch-up (Postgres);
-Kubernetes on `kind`; and a [published load test](loadtest/RESULTS.md).
-Next: per-object CRDT convergence and snapshot compaction.
+```bash
+make kind-up        # create the cluster, build and load the image, deploy
+make k8s-forward    # http://localhost:8080
+make kind-down
+```
+
+To host it on a real server with HTTPS, see [deploy/prod](deploy/prod/README.md).
+
+## Tests
+
+```bash
+make check    # gofmt, go vet, go test -race, web typecheck and build
+```
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same steps, confirms the generated GraphQL code matches the schema, and runs the two cross-node scripts above against the docker compose stack.
+
+## Load test
+
+[k6](https://k6.io) opens many WebSocket clients in rooms of 20. Each client draws about 5 times a second, and every receiver records how long each stroke took to arrive.
+
+```bash
+make loadtest CONNS=500                          # against docker compose
+make kind-up && make k8s-loadtest CONNS=500      # in-cluster k6 Job, no port-forward in the path
+```
+
+Results and the bottleneck analysis are in [loadtest/RESULTS.md](loadtest/RESULTS.md).
+
+## How it works
+
+- **Gateway nodes are stateless.** Each one ([cmd/gateway](cmd/gateway/main.go)) holds WebSocket clients and a map of which board each is on. Any node can serve any board, so there are no sticky sessions.
+- **Redis pub/sub moves edits between nodes.** A node delivers an edit to its own clients first, then publishes it to the board's channel. Frames carry the origin node id so a node skips its own echo, and a node subscribes to a board only while it has clients there ([internal/hub/redis.go](internal/hub/redis.go)).
+- **Edits are small JSON ops:** `add` carries a whole object with its id, `erase` carries ids, `clear` wipes the board. The relay never parses them. Clients upsert by id, so replaying an `add` twice never creates a copy, and a move is just a new `add` for the same id.
+- **Postgres keeps the op log, off the hot path.** The receiving node queues the op and a background writer batch-inserts every 200 ms or 500 ops. A new client replays the board's log in order ([internal/store/postgres.go](internal/store/postgres.go)). Cursors are never stored.
+- **Two transports.** Live drawing uses raw WebSocket. Listing, creating, and deleting boards use a small GraphQL API at `/graphql`, built as a federation subgraph.
+
+More detail: [ARCHITECTURE.md](ARCHITECTURE.md) (diagram and state model), [DECISIONS.md](DECISIONS.md) (the trade-offs), [GRAPHQL.md](GRAPHQL.md) (the control plane), [DESIGN.md](DESIGN.md) (the UI design system).
+
+## Known limits
+
+- **Concurrent edits to the same object** are not merged. Each client keeps whichever version arrived last, so two people moving one shape at the same moment on different nodes can briefly see different results until a reload. Per-object conflict resolution is the next planned step.
+- **Delivery is best effort.** A client whose send buffer is full misses frames, and the Postgres writer drops ops if its queue fills. This keeps one slow client from stalling a board, at the cost of possible gaps.
+- **No accounts.** Anyone with a board link can draw on it, and the GraphQL API can delete boards. WebSocket origins are not checked.
+- **No snapshots yet.** A late joiner replays the full op log, including every past version of a moved object.
 
 ## License
 
