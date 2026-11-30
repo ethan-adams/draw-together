@@ -1,5 +1,4 @@
-# Draw: the Makefile is the front door.
-# Right now: single-node dev. Kubernetes / kind / k6 targets land in later steps.
+# Draw: the Makefile is the front door. Run `make` to list the targets.
 
 .DEFAULT_GOAL := help
 GATEWAY := ./cmd/gateway
@@ -32,6 +31,13 @@ build: ## Compile the gateway binary to ./bin/gateway
 .PHONY: test
 test: ## Run tests
 	go test ./...
+
+.PHONY: check
+check: ## What CI runs: gofmt, vet, tests with -race, web typecheck + build
+	@test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; }
+	go vet ./...
+	go test -race ./...
+	cd web && npm ci && npm run build
 
 .PHONY: fmt
 fmt: ## Format Go code
@@ -80,7 +86,7 @@ k8s-forward: ## Port-forward the gateway to http://localhost:8080 for the browse
 
 .PHONY: metrics-server
 metrics-server: ## Install metrics-server (kind-friendly) and apply the HPA
-	kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+	kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
 	kubectl patch deploy metrics-server -n kube-system --type=json \
 	  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
 	kubectl -n kube-system rollout status deploy/metrics-server --timeout=120s
