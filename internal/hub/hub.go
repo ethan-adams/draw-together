@@ -3,7 +3,13 @@
 // Broadcaster, so the same code runs as a single node or as one of many.
 package hub
 
-import "sync"
+import (
+	"context"
+	"net/http"
+	"sync"
+
+	"github.com/ethan-adams/draw-together/internal/httpx"
+)
 
 // Broadcaster moves a board's messages beyond this process.
 //
@@ -40,8 +46,19 @@ type Hub struct {
 	// in the hello message so a demo can show which node served them.
 	NodeName string
 
+	// CheckOrigin decides which pages may open a socket. New sets it to a
+	// same-origin check; main adds the configured allowlist.
+	CheckOrigin func(*http.Request) bool
+	// TrustProxy makes ClientIP read X-Forwarded-For (set it only behind a
+	// proxy that sets that header, such as the bundled Caddy).
+	TrustProxy bool
+	// MaxConnsPerIP caps concurrent sockets from one client IP. 0 means no cap.
+	MaxConnsPerIP int
+
 	mu     sync.RWMutex
 	boards map[string]map[*Client]struct{}
+	perIP  map[string]int
+	pumps  sync.WaitGroup // running readPumps, so shutdown can wait for them
 	b      Broadcaster
 	rec    Recorder
 }
@@ -50,8 +67,10 @@ type Hub struct {
 // persistence. Call SetBroadcaster / SetRecorder to change either.
 func New() *Hub {
 	h := &Hub{
-		boards: make(map[string]map[*Client]struct{}),
-		rec:    nopRecorder{},
+		CheckOrigin: httpx.OriginChecker(nil),
+		boards:      make(map[string]map[*Client]struct{}),
+		perIP:       make(map[string]int),
+		rec:         nopRecorder{},
 	}
 	h.b = NewLocalBroadcaster(h)
 	return h
@@ -129,6 +148,57 @@ func (h *Hub) DeliverLocal(boardID, senderID string, payload []byte) {
 		default:
 			// Slow consumer: drop this frame rather than stall the board.
 		}
+	}
+}
+
+// reserveIP counts one more socket for ip, or reports false if that would go
+// over MaxConnsPerIP. Every true result must be paired with releaseIP.
+func (h *Hub) reserveIP(ip string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.MaxConnsPerIP > 0 && h.perIP[ip] >= h.MaxConnsPerIP {
+		return false
+	}
+	h.perIP[ip]++
+	return true
+}
+
+func (h *Hub) releaseIP(ip string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.perIP[ip] <= 1 {
+		delete(h.perIP, ip)
+	} else {
+		h.perIP[ip]--
+	}
+}
+
+// CloseAll tells every connected client this node is going away, closes the
+// sockets, and waits (until ctx ends) for their read loops to exit, so nothing
+// is still being recorded afterwards. Clients reconnect through the load
+// balancer to another node and replay the board from the op log. Used on
+// shutdown.
+func (h *Hub) CloseAll(ctx context.Context) {
+	h.mu.RLock()
+	var all []*Client
+	for _, m := range h.boards {
+		for c := range m {
+			all = append(all, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range all {
+		c.closeGoingAway()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.pumps.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 

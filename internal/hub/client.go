@@ -4,35 +4,54 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
 	"time"
 
+	"github.com/ethan-adams/draw-together/internal/httpx"
+	"github.com/ethan-adams/draw-together/internal/protocol"
 	"github.com/gorilla/websocket"
 )
 
 const (
-	writeWait      = 10 * time.Second
-	pongWait       = 60 * time.Second
-	pingPeriod     = (pongWait * 9) / 10
-	maxMessageSize = 1 << 20 // 1 MiB
-	sendBuffer     = 256
+	writeWait  = 10 * time.Second
+	pongWait   = 60 * time.Second
+	pingPeriod = (pongWait * 9) / 10
+	sendBuffer = 256
 )
 
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	// Dev default: accept any origin. Tighten via an allowlist before exposing
-	// the gateway beyond localhost / the cluster.
-	CheckOrigin: func(r *http.Request) bool { return true },
-}
+// Inbound rate limits, per connection. Two buckets so a burst of cursor moves
+// can never starve a real edit.
+//
+// Cursors: the client sends one per pointer move, about one per display frame.
+// 60 per second keeps cursors smooth; extra frames on a faster display are
+// dropped, and peers only see the latest position anyway.
+//
+// Durable ops: the client sends one when a pointer is released, so a person
+// makes a few per second at most. Each op costs 1 token plus 1 per 16 KiB, so a
+// big stroke costs more than a click: about 10 ops and roughly 160 KiB per
+// second sustained, with room for a burst.
+const (
+	cursorRate   = 60
+	cursorBurst  = 120
+	durableRate  = 10
+	durableBurst = 60
+	durableUnit  = 16 << 10
+)
 
 // Client is one WebSocket connection bound to a single board.
 type Client struct {
 	id      string
 	boardID string
+	ip      string
 	hub     *Hub
 	conn    *websocket.Conn
 	send    chan []byte
+
+	cursors *httpx.Bucket
+	durable *httpx.Bucket
+	limited int // messages dropped by a rate limit
+	invalid int // messages dropped by validation
 }
 
 // ServeWS upgrades an HTTP request to a WebSocket and registers the client on
@@ -42,19 +61,39 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if boardID == "" {
 		boardID = "default"
 	}
+	if !protocol.ValidBoardID(boardID) {
+		http.Error(w, "invalid board id", http.StatusBadRequest)
+		return
+	}
 
+	ip := httpx.ClientIP(r, h.TrustProxy)
+	if !h.reserveIP(ip) {
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
+
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     h.CheckOrigin,
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		return // Upgrade already wrote an error response.
+		h.releaseIP(ip)
+		return // Upgrade already wrote an error response (403 for a bad origin).
 	}
 
 	c := &Client{
 		id:      newID(),
 		boardID: boardID,
+		ip:      ip,
 		hub:     h,
 		conn:    conn,
 		send:    make(chan []byte, sendBuffer),
+		cursors: httpx.NewBucket(cursorRate, cursorBurst),
+		durable: httpx.NewBucket(durableRate, durableBurst),
 	}
+	h.pumps.Add(1) // released when readPump exits
 	h.add(c)
 
 	// Start the writer first so the sends below can't deadlock on the buffer,
@@ -83,11 +122,17 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 // closes, then removes the client.
 func (c *Client) readPump() {
 	defer func() {
+		defer c.hub.pumps.Done()
 		c.hub.remove(c)
+		c.hub.releaseIP(c.ip)
 		_ = c.conn.Close()
+		if c.limited > 0 || c.invalid > 0 {
+			log.Printf("client %s on %s: dropped %d rate-limited and %d invalid messages",
+				c.id, c.boardID, c.limited, c.invalid)
+		}
 	}()
 
-	c.conn.SetReadLimit(maxMessageSize)
+	c.conn.SetReadLimit(protocol.MaxMessageBytes)
 	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error {
 		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
@@ -98,8 +143,31 @@ func (c *Client) readPump() {
 		if err != nil {
 			return
 		}
-		c.hub.Publish(c.boardID, c.id, msg)
+		if c.admit(msg, time.Now()) {
+			c.hub.Publish(c.boardID, c.id, msg)
+		}
 	}
+}
+
+// admit validates msg and charges it to the right rate limit. A message that
+// fails either check is dropped without closing the socket, the same
+// best-effort stance as delivery.
+func (c *Client) admit(msg []byte, now time.Time) bool {
+	kind, err := protocol.Validate(msg)
+	if err != nil {
+		c.invalid++
+		return false
+	}
+	ok := false
+	if kind == protocol.Transient {
+		ok = c.cursors.Allow(now, 1)
+	} else {
+		ok = c.durable.Allow(now, 1+float64(len(msg)/durableUnit))
+	}
+	if !ok {
+		c.limited++
+	}
+	return ok
 }
 
 // writePump drains the send channel to the socket and keeps the connection
@@ -129,6 +197,14 @@ func (c *Client) writePump() {
 			}
 		}
 	}
+}
+
+// closeGoingAway sends a "going away" close frame and closes the socket, which
+// ends both pumps. WriteControl is safe to call alongside writePump.
+func (c *Client) closeGoingAway() {
+	msg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "server restarting")
+	_ = c.conn.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second))
+	_ = c.conn.Close()
 }
 
 func newID() string {
