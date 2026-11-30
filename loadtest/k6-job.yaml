@@ -14,7 +14,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: k6
-          image: grafana/k6:latest
+          image: grafana/k6:2.2.0
           command: ["k6", "run", "/scripts/ws_load.js"]
           env:
             - { name: URL, value: "ws://draw-gateway:8080/ws" }

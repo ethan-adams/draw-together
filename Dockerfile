@@ -7,20 +7,22 @@ COPY web/ ./
 RUN npm run build
 
 # 2) Build a small static gateway binary.
-FROM golang:1.25-alpine AS build
+FROM golang:1.26.11-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -o /out/gateway ./cmd/gateway
 
-# 3) Minimal runtime image with the binary + built UI.
-FROM alpine:3.20
+# 3) Minimal runtime image with the binary + built UI, run as a non-root user.
+#    (busybox wget, already in alpine, serves the healthcheck.)
+FROM alpine:3.23
 WORKDIR /app
-RUN apk add --no-cache wget
+RUN adduser -D -H -u 10001 draw
 COPY --from=build /out/gateway /app/gateway
 COPY --from=web /web/dist /app/web
 ENV WEB_DIR=/app/web
+USER draw
 EXPOSE 8080
 HEALTHCHECK --interval=5s --timeout=3s --retries=5 \
   CMD wget -qO- http://localhost:8080/healthz || exit 1

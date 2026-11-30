@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.26.11"
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
@@ -43,6 +43,24 @@ jobs:
       - run: npm ci
       - run: npm run build
 
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scan the full history, not just the last commit
+      - name: gitleaks
+        # safe.directory: the container's git would otherwise refuse a checkout
+        # owned by the runner user and scan nothing. The grep fails the step if
+        # that ever happens, instead of passing on an empty scan.
+        run: |
+          docker run --rm \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 \
+            detect --source /repo --redact --verbose 2>&1 | tee gitleaks.log
+          grep -q "commits scanned" gitleaks.log
+
   cross-node:
     name: Two nodes, Redis, Postgres (docker compose)
     runs-on: ubuntu-24.04
@@ -51,7 +69,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.26.11"
       - name: Start the two-node stack
         run: docker compose up --build --detach --wait
       - name: Live sync crosses nodes
