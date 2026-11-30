@@ -52,6 +52,7 @@ if [ ! -f .env ]; then
 	cat > .env <<EOF
 DRAW_DOMAIN=${DRAW_DOMAIN}
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
+ADMIN_TOKEN=$(openssl rand -hex 24)
 EOF
 fi
 

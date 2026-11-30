@@ -5,7 +5,7 @@ This is a federation subgraph: `Board` is an entity (note @key), so a future
 supergraph router can reference a Draw board from other subgraphs by id and
 stitch in fields each subgraph owns. The live drawing does NOT live here; that
 stays on the raw WebSocket hot path. GraphQL is only for the rare, typed calls:
-list boards, look one up, create one.
+list boards, look one up, create one, delete one.
 """
 type Board @key(fields: "id") {
   "URL-safe id; open the board at /?board=<id>."
@@ -25,8 +25,11 @@ type Query {
 }
 
 type Mutation {
-  "Register a named board and return it; open it at /?board=<id>."
+  "Register a named board and return it; open it at /?board=<id>. Title: 1 to 80 characters. Rate limited per client IP."
   createBoard(title: String!): Board!
-  "Delete a board and its drawing. Returns true."
+  """
+  Delete a board and its drawing. Returns true. Needs the server's admin token
+  in an Authorization: Bearer header; disabled when no token is configured.
+  """
   deleteBoard(id: ID!): Boolean!
 }

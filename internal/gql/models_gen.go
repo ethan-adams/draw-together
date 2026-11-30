@@ -8,7 +8,7 @@ package gql
 // supergraph router can reference a Draw board from other subgraphs by id and
 // stitch in fields each subgraph owns. The live drawing does NOT live here; that
 // stays on the raw WebSocket hot path. GraphQL is only for the rare, typed calls:
-// list boards, look one up, create one.
+// list boards, look one up, create one, delete one.
 type Board struct {
 	// URL-safe id; open the board at /?board=<id>.
 	ID    string `json:"id"`

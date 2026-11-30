@@ -13,6 +13,8 @@ name: draw
 x-gateway-env: &gateway-env
   REDIS_ADDR: redis:6379
   POSTGRES_DSN: postgres://draw:draw@postgres:5432/draw?sslmode=disable
+  # The lb (Caddy) sets X-Forwarded-For, so per-IP limits see the real client.
+  TRUST_PROXY: "true"
 
 services:
   redis:

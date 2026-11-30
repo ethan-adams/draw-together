@@ -6,6 +6,17 @@
 // POSTGRES_DSN is set, so a late joiner on any node sees the current drawing.
 // With neither set, the node runs standalone with in-process delivery and
 // in-memory catch-up.
+//
+// Security settings, all from the environment:
+//
+//	ALLOWED_ORIGINS   extra page origins allowed to open a socket, comma
+//	                  separated (same-origin pages are always allowed)
+//	TRUST_PROXY       "true" behind Caddy: read the client IP from
+//	                  X-Forwarded-For for per-IP limits
+//	MAX_CONNS_PER_IP  cap on concurrent sockets per client IP (0 = no cap)
+//	ADMIN_TOKEN       bearer token for deleteBoard; unset disables deletion
+//	DRAW_ENV          "production" turns off GraphQL introspection and the
+//	                  playground
 package main
 
 import (
@@ -14,8 +25,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 
 	"github.com/ethan-adams/draw-together/internal/gql"
+	"github.com/ethan-adams/draw-together/internal/httpx"
 	"github.com/ethan-adams/draw-together/internal/hub"
 	"github.com/ethan-adams/draw-together/internal/store"
 )
@@ -27,8 +40,20 @@ func main() {
 
 	ctx := context.Background()
 
+	production := os.Getenv("DRAW_ENV") == "production"
+	trustProxy := os.Getenv("TRUST_PROXY") == "true"
+
 	h := hub.New()
 	h.NodeName = nodeName()
+	h.TrustProxy = trustProxy
+	h.CheckOrigin = httpx.OriginChecker(httpx.SplitList(os.Getenv("ALLOWED_ORIGINS")))
+	if v := os.Getenv("MAX_CONNS_PER_IP"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			log.Fatalf("MAX_CONNS_PER_IP must be a whole number, got %q", v)
+		}
+		h.MaxConnsPerIP = n
+	}
 
 	// Fan-out: Redis across nodes, or in-process for a single node.
 	if redisAddr := os.Getenv("REDIS_ADDR"); redisAddr != "" {
@@ -66,12 +91,18 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	// Cold path: the GraphQL control plane (list/create boards) + a playground.
-	mux.Handle("/graphql", gql.NewServer(registry))
-	mux.Handle("/graphql/playground", gql.PlaygroundHandler())
+	// Cold path: the GraphQL control plane (list/create/delete boards).
+	mux.Handle("/graphql", gql.NewServer(registry, gql.Options{
+		AdminToken:    os.Getenv("ADMIN_TOKEN"),
+		Introspection: !production,
+		TrustProxy:    trustProxy,
+	}))
+	if !production {
+		mux.Handle("/graphql/playground", gql.PlaygroundHandler())
+	}
 	mux.Handle("/", http.FileServer(http.Dir(*webDir)))
 
-	log.Printf("draw gateway listening on %s (serving %q)", *addr, *webDir)
+	log.Printf("draw gateway listening on %s (serving %q, production=%v)", *addr, *webDir, production)
 	if err := http.ListenAndServe(*addr, mux); err != nil {
 		log.Fatal(err)
 	}

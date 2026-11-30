@@ -9,12 +9,20 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // CreateBoard is the resolver for the createBoard field.
 func (r *mutationResolver) CreateBoard(ctx context.Context, title string) (*Board, error) {
-	if strings.TrimSpace(title) == "" {
+	title = strings.TrimSpace(title)
+	if title == "" {
 		return nil, fmt.Errorf("title is required")
+	}
+	if utf8.RuneCountInString(title) > maxTitleLength {
+		return nil, fmt.Errorf("title is longer than %d characters", maxTitleLength)
+	}
+	if !r.CreateLimit.Allow(infoFrom(ctx).ip, r.Now()) {
+		return nil, fmt.Errorf("too many new boards from this address; try again in a minute")
 	}
 	b, err := r.Reg.CreateBoard(ctx, title)
 	if err != nil {
@@ -25,6 +33,9 @@ func (r *mutationResolver) CreateBoard(ctx context.Context, title string) (*Boar
 
 // DeleteBoard is the resolver for the deleteBoard field.
 func (r *mutationResolver) DeleteBoard(ctx context.Context, id string) (bool, error) {
+	if !r.isAdmin(ctx) {
+		return false, fmt.Errorf("not authorized to delete boards")
+	}
 	if err := r.Reg.DeleteBoard(ctx, id); err != nil {
 		return false, err
 	}

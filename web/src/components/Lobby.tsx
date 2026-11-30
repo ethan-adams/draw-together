@@ -14,16 +14,28 @@ const BOARDS_QUERY = `{ boards { id title objectCount lastActiveAt createdAt } }
 const CREATE_MUTATION = `mutation($t: String!) { createBoard(title: $t) { id } }`;
 const DELETE_MUTATION = `mutation($id: ID!) { deleteBoard(id: $id) }`;
 
+// Deleting boards needs the server's ADMIN_TOKEN. The delete buttons only show
+// in a browser where the owner has saved it once, from the dev console:
+//   localStorage.setItem('draw-admin-token', '<token>')
+const adminToken = (): string => {
+  try {
+    return localStorage.getItem('draw-admin-token') || '';
+  } catch {
+    return '';
+  }
+};
+
 export function Lobby({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: () => void }) {
   const [boards, setBoards] = useState<Board[] | null>(null);
   const [title, setTitle] = useState('');
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [token] = useState(adminToken);
 
   useEffect(() => {
     gql<{ boards: Board[] }>(BOARDS_QUERY)
       .then((d) => setBoards(d.boards))
-      .catch((e) => setErr(String(e.message || e)));
+      .catch((e) => setErr(`Couldn’t reach the board service: ${String(e.message || e)}`));
   }, []);
 
   const create = async (e: React.FormEvent) => {
@@ -50,7 +62,7 @@ export function Lobby({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: (
     const prev = boards;
     setBoards((bs) => (bs ? bs.filter((x) => x.id !== b.id) : bs)); // optimistic
     try {
-      await gql(DELETE_MUTATION, { id: b.id });
+      await gql(DELETE_MUTATION, { id: b.id }, token);
     } catch (e) {
       setErr(String((e as Error).message || e));
       setBoards(prev); // rollback
@@ -98,7 +110,7 @@ export function Lobby({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: (
           </button>
         </form>
 
-        {err && <div className="lobby-err">Couldn’t reach the board service: {err}</div>}
+        {err && <div className="lobby-err">{err}</div>}
 
         <div className="board-grid">
           {boards === null ? (
@@ -114,9 +126,11 @@ export function Lobby({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: (
                     {b.objectCount} object{b.objectCount === 1 ? '' : 's'} · {relTime(b.lastActiveAt ?? b.createdAt)}
                   </div>
                 </a>
-                <button className="board-del" onClick={() => del(b)} title="Delete board" aria-label={`Delete ${b.title}`}>
-                  ×
-                </button>
+                {token && (
+                  <button className="board-del" onClick={() => del(b)} title="Delete board" aria-label={`Delete ${b.title}`}>
+                    ×
+                  </button>
+                )}
               </div>
             ))
           )}

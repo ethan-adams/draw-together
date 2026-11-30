@@ -14,6 +14,12 @@ name: draw-prod
 x-gateway-env: &gateway-env
   REDIS_ADDR: redis:6379
   POSTGRES_DSN: postgres://draw:${POSTGRES_PASSWORD}@postgres:5432/draw?sslmode=disable
+  # Public-facing settings (see cmd/gateway/main.go for each one).
+  DRAW_ENV: production              # no GraphQL introspection or playground
+  TRUST_PROXY: "true"               # Caddy sets X-Forwarded-For
+  ALLOWED_ORIGINS: https://${DRAW_DOMAIN}
+  MAX_CONNS_PER_IP: "50"
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-}     # unset = nobody can delete boards
 
 services:
   redis:
