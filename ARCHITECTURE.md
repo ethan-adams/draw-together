@@ -6,7 +6,7 @@ One logical whiteboard, many people, and more people than a single process shoul
 The design goal is **horizontal scale**: handle more clients by running more identical
 gateway nodes, never by making one node bigger or special.
 
-## Where it is today (single node)
+## One node
 
 ```mermaid
 flowchart LR
@@ -18,10 +18,11 @@ flowchart LR
 
 The gateway's `hub` is a content-agnostic byte relay: it tracks which clients are on which
 board and forwards each inbound frame to the others. It never parses the drawing protocol.
-That is the whole point. The relay boundary is a plain "publish these bytes to this board,"
-which is exactly the shape Redis pub/sub takes next.
+The relay boundary is a plain "publish these bytes to this board," which is exactly the
+shape Redis pub/sub takes. With no `REDIS_ADDR` or `POSTGRES_DSN` set (`make dev`), a
+single node delivers in-process and keeps boards in memory.
 
-## Where it's going (N nodes, one board)
+## Many nodes, one board
 
 ```mermaid
 flowchart LR
@@ -35,13 +36,14 @@ flowchart LR
   C -- WS --> G2
   G1 <-- pub/sub --> R[(Redis)]
   G2 <-- pub/sub --> R
-  G1 & G2 --- P[(Postgres:\nsnapshots + op log)]
-  A -. GraphQL: auth / list / load .-> API[GraphQL control plane]
+  G1 & G2 --- P[(Postgres:\nop log + board list)]
 ```
 
-An edit arrives at whichever node the client connected to. That node publishes it to the
-board's Redis channel; every node subscribed to that channel delivers it to its own local
-clients. No node owns the board, so adding replicas just adds capacity.
+An edit arrives at whichever node the client connected to. That node delivers it to its own
+clients, publishes it to the board's Redis channel, and queues it for Postgres. Every other
+node subscribed to that channel delivers it to its local clients. No node owns the board, so
+adding replicas just adds capacity. Each gateway also serves the GraphQL control plane and
+the static UI.
 
 ## Two transports, on purpose
 
@@ -60,25 +62,30 @@ clients. No node owns the board, so adding replicas just adds capacity.
 - **Snapshot:** a periodic materialization so a late joiner loads current state + a short
   tail instead of replaying everything. *(planned optimization)*
 - **CRDT:** per-object last-write-wins so two people editing the *same* object converge
-  without a lock. *(planned, step 5)*
+  without a lock. *(planned)* Today each client keeps whichever version of an object
+  arrived last, so concurrent edits to one object can differ between clients until a reload.
 
-## Build steps
+## Status
 
-1. ✅ Single-node gateway + live canvas (byte relay, ping/pong, best-effort delivery)
-2. ✅ Redis pub/sub fan-out: multiple nodes serve one board (`docker compose up`)
-3. ✅ Durable board state + cross-node catch-up: op log in Postgres, replayed on
-   join via an async batched writer (snapshot compaction is a later optimization)
-4. ✅ GraphQL control plane: list/create boards, served as a gqlgen **federation
-   subgraph** at `/graphql`; the lobby is its client (see [GRAPHQL.md](GRAPHQL.md)).
-   No accounts by design.
-5. ⬜ Per-object CRDT convergence
-6. ✅ Kubernetes on `kind`: 3-node cluster, 3 stateless gateway replicas (HPA manifest
-   included; needs metrics-server)
-7. ✅ k6 load test + published results: see [loadtest/RESULTS.md](loadtest/RESULTS.md)
-8. ✅ Diagram canvas (React + TypeScript), a retained scene drawn through a pan/zoom
-   lens: shapes, edge-snapping connectors, freehand, and an eraser; infinite zoom/pan;
-   survives resize; in a documented design system (see [DESIGN.md](DESIGN.md))
-9. ✅ One-command production deploy: the whole stack on one host behind Caddy with
-   automatic HTTPS (see [`deploy/prod`](deploy/prod))
-10. 🔧 Finishing kit: ADRs ✅ · screenshots ✅ · load test ✅; a two-node collaboration
-    gif is the last polish
+Built:
+
+- Single-node gateway and live canvas (byte relay, ping/pong, best-effort delivery)
+- Redis pub/sub fan-out: multiple nodes serve one board (`docker compose up`)
+- Durable boards and cross-node catch-up: op log in Postgres, written by an async batched
+  writer and replayed on join
+- GraphQL control plane: list, create, and delete boards, served as a gqlgen federation
+  subgraph at `/graphql`; the lobby is its client (see [GRAPHQL.md](GRAPHQL.md)). No
+  accounts by design.
+- Kubernetes on `kind`: 3-node cluster, 3 stateless gateway replicas (an HPA manifest is
+  included; it needs metrics-server)
+- k6 load test and published results: see [loadtest/RESULTS.md](loadtest/RESULTS.md)
+- Diagram canvas (React + TypeScript): a retained scene drawn through a pan/zoom lens, with
+  shapes, edge-snapping connectors, text, freehand, and an eraser, in a documented design
+  system (see [DESIGN.md](DESIGN.md))
+- One-command production deploy: the whole stack on one host behind Caddy with automatic
+  HTTPS (see [`deploy/prod`](deploy/prod))
+
+Not built yet:
+
+- Per-object conflict resolution (CRDT) for concurrent edits to the same object
+- Snapshot compaction of the op log

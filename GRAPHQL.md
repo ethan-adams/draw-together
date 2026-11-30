@@ -6,7 +6,7 @@ Draw has **two transports on purpose**, and this doc is about the quieter one.
   second per client. It stays a lean byte relay. You never want this going
   through GraphQL.
 - **Cold path (GraphQL).** The rare, typed calls: *list boards, look one up,
-  create one.* That's what lives here, at **`/graphql`**.
+  create one, delete one.* That's what lives here, at **`/graphql`**.
 
 Keeping them separate is the whole point. See [DECISIONS.md](DECISIONS.md) for
 why the 60fps stream is not GraphQL subscriptions.
@@ -29,6 +29,7 @@ type Query {
 
 type Mutation {
   createBoard(title: String!): Board!
+  deleteBoard(id: ID!): Boolean!
 }
 ```
 
@@ -55,8 +56,9 @@ curl -s localhost:8080/graphql -H 'content-type: application/json' \
 ```
 
 The **lobby** (the app's home page, when there's no `?board=` in the URL) is
-just a thin client over these two operations: it renders the `boards` query as
-cards and calls `createBoard` when you name one. Open a board and the drawing
+just a thin client over these operations: it renders the `boards` query as
+cards, calls `createBoard` when you name one, and calls `deleteBoard` from
+each card's delete button. Open a board and the drawing
 switches to the WebSocket hot path.
 
 ## How it's wired

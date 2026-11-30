@@ -10,22 +10,23 @@ the drawing protocol.
 **Why:** the fan-out is the hot path. Keeping it a plain "deliver these bytes to this board"
 means (a) the CPU cost per message is buffer copies, not JSON parsing, and (b) swapping
 in-process delivery for Redis pub/sub is a drop-in. Publishing bytes to a channel is the
-same operation. Semantics (draw/cursor/clear) live in the client and, later, in the
-persistence layer that folds ops into snapshots, not in the relay.
+same operation. Semantics (add/erase/clear/cursor) live in the client. The persistence layer
+reads only each op's `type` field to decide what to store; the relay reads nothing.
 
 ## ADR 2: Best-effort delivery on the hot path
 
 **Decision:** if a client's send buffer is full, drop the frame instead of blocking the board.
 
-**Why:** Draw values freshness over guaranteed delivery. A missed intermediate stroke is
-corrected by the next point; a client that fell far behind is repaired by loading a snapshot,
-not by replaying a backlog. Blocking every fast client to wait on one slow one is the worse
-failure. The cost is documented, not hidden: the drop is where reliability would otherwise go.
+**Why:** Draw values freshness over guaranteed delivery. Each `add` carries the whole object,
+so a later edit to the same object repairs a missed one; a client that missed a new object
+gets it the next time it loads the board and replays the log. Blocking every fast client to
+wait on one slow one is the worse failure. The cost is documented, not hidden: the drop is
+where reliability would otherwise go.
 
 ## ADR 3: GraphQL for the cold path, raw WebSocket for the hot path
 
-**Decision:** two transports. GraphQL for auth, listing/creating boards, and loading a
-snapshot; raw WebSocket for cursors and strokes.
+**Decision:** two transports. GraphQL for listing, creating, and deleting boards; raw
+WebSocket for cursors, objects, and erases.
 
 **Why:** cursors move at pointer speed, tens of messages per second per client. Pushing that
 through GraphQL subscriptions pays query-plan and envelope overhead on every frame for no
@@ -40,8 +41,9 @@ sticky load balancer.
 
 **Why:** it keeps nodes stateless and interchangeable, the property that makes horizontal
 scale work. A client can land on any node; the node subscribes to the board's channel and gets
-every edit. Tradeoff: Redis is a shared dependency and a scaling axis of its own (channels,
-throughput), which the load-test step measures rather than assumes.
+every edit. Tradeoff: Redis is a shared dependency, a single point of failure in this setup,
+and a scaling axis of its own (channels, throughput). In the published load test the 2-CPU VM
+ran out of CPU first, so Redis on its own was not measured.
 
 Three details make it behave:
 
@@ -63,8 +65,9 @@ joining late replays the board's ops from Postgres, so catch-up works on any nod
 **Why:** the drawing path handles many messages per second per client; a synchronous database
 write per stroke would gate throughput and pollute the load-test latency numbers. Batching turns
 a flood of tiny inserts into a few array inserts. The writer sheds under overload rather than
-blocking a client: the same best-effort stance as delivery, and a dropped stroke is corrected
-by the next one. The origin node is the only one that records (remote copies arrive via the
-broadcaster, which doesn't persist), so each op is stored exactly once. Cursors are presence, not
+blocking a client: the same best-effort stance as delivery. The cost is that a dropped op is
+missing from the log, so a late joiner will not see it (a later edit to the same object
+restores it). The origin node is the only one that records (remote copies arrive via the
+broadcaster, which doesn't persist), so each op is stored at most once, never twice. Cursors are presence, not
 history, so they're never written. Compaction (folding the op log into periodic snapshots) is the
 next optimization once boards get long. The interface already hides it from callers.
