@@ -21,11 +21,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
+	"time"
 
 	"github.com/ethan-adams/draw-together/internal/gql"
 	"github.com/ethan-adams/draw-together/internal/httpx"
@@ -33,12 +37,17 @@ import (
 	"github.com/ethan-adams/draw-together/internal/store"
 )
 
+// shutdownGrace bounds a graceful stop. It fits inside Docker's default 10s
+// stop timeout and Kubernetes' default 30s termination grace period.
+const shutdownGrace = 8 * time.Second
+
 func main() {
 	addr := flag.String("addr", envOr("ADDR", ":8080"), "listen address")
 	webDir := flag.String("web", envOr("WEB_DIR", "web/dist"), "static assets directory")
 	flag.Parse()
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	production := os.Getenv("DRAW_ENV") == "production"
 	trustProxy := os.Getenv("TRUST_PROXY") == "true"
@@ -56,8 +65,10 @@ func main() {
 	}
 
 	// Fan-out: Redis across nodes, or in-process for a single node.
+	var rb *hub.RedisBroadcaster
 	if redisAddr := os.Getenv("REDIS_ADDR"); redisAddr != "" {
-		rb, err := hub.NewRedisBroadcaster(ctx, redisAddr, h)
+		var err error
+		rb, err = hub.NewRedisBroadcaster(context.Background(), redisAddr, h)
 		if err != nil {
 			log.Fatalf("redis fan-out unavailable at %s: %v", redisAddr, err)
 		}
@@ -70,13 +81,15 @@ func main() {
 	// Persistence: Postgres shared across nodes, or in-memory for a single node.
 	// The recorder is also the board registry the GraphQL control plane reads.
 	var registry store.BoardRegistry
+	var pg *store.PostgresRecorder
 	if dsn := os.Getenv("POSTGRES_DSN"); dsn != "" {
-		pr, err := store.NewPostgres(ctx, dsn)
+		var err error
+		pg, err = store.NewPostgres(context.Background(), dsn)
 		if err != nil {
 			log.Fatalf("postgres unavailable: %v", err)
 		}
-		h.SetRecorder(pr)
-		registry = pr
+		h.SetRecorder(pg)
+		registry = pg
 		log.Printf("persistence: postgres (shared catch-up)")
 	} else {
 		mem := store.NewMemory()
@@ -100,11 +113,50 @@ func main() {
 	if !production {
 		mux.Handle("/graphql/playground", gql.PlaygroundHandler())
 	}
-	mux.Handle("/", http.FileServer(http.Dir(*webDir)))
+	mux.Handle("/", httpx.WithCSP(httpx.AppCSP, http.FileServer(http.Dir(*webDir))))
 
-	log.Printf("draw gateway listening on %s (serving %q, production=%v)", *addr, *webDir, production)
-	if err := http.ListenAndServe(*addr, mux); err != nil {
-		log.Fatal(err)
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           httpx.BaseHeaders(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+
+	go func() {
+		log.Printf("draw gateway listening on %s (serving %q, production=%v)", *addr, *webDir, production)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Printf("shutting down")
+	shutdown(srv, h, pg, rb)
+}
+
+// shutdown stops the node in an order that loses as little as possible:
+//  1. stop accepting new requests and let in-flight HTTP calls finish,
+//  2. close every WebSocket with "going away" so clients reconnect elsewhere,
+//  3. flush the ops already queued for Postgres,
+//  4. close Redis.
+func shutdown(srv *http.Server, h *hub.Hub, pg *store.PostgresRecorder, rb *hub.RedisBroadcaster) {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("http shutdown: %v", err)
+	}
+	h.CloseAll(ctx)
+	if pg != nil {
+		if err := pg.Close(ctx); err != nil {
+			log.Printf("postgres flush: %v", err)
+		} else {
+			log.Printf("postgres: queued ops flushed")
+		}
+	}
+	if rb != nil {
+		_ = rb.Close()
 	}
 }
 

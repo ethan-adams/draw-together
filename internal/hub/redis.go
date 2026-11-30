@@ -115,3 +115,9 @@ func (b *RedisBroadcaster) receiveLoop() {
 		b.hub.DeliverLocal(boardFrom(msg.Channel), "", data[idLen:])
 	}
 }
+
+// Close stops the receive loop and closes the Redis connections.
+func (b *RedisBroadcaster) Close() error {
+	_ = b.pubsub.Close()
+	return b.rdb.Close()
+}

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,6 +26,10 @@ type PostgresRecorder struct {
 	pool *pgxpool.Pool
 	ctx  context.Context
 	ch   chan pgEvent
+
+	stopOnce sync.Once
+	stop     chan struct{} // closed by Close: drain the queue and exit
+	done     chan struct{} // closed by the writer once the queue is flushed
 }
 
 type pgEvent struct {
@@ -43,7 +48,13 @@ func NewPostgres(ctx context.Context, dsn string) (*PostgresRecorder, error) {
 		pool.Close()
 		return nil, err
 	}
-	p := &PostgresRecorder{pool: pool, ctx: ctx, ch: make(chan pgEvent, writerQueue)}
+	p := &PostgresRecorder{
+		pool: pool,
+		ctx:  ctx,
+		ch:   make(chan pgEvent, writerQueue),
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
 	go p.writer()
 	return p, nil
 }
@@ -110,23 +121,39 @@ func (p *PostgresRecorder) writer() {
 		boards, ops = boards[:0], ops[:0]
 	}
 
+	apply := func(ev pgEvent) {
+		if ev.clear {
+			flush() // apply pending draws before wiping
+			if _, err := p.pool.Exec(p.ctx, `DELETE FROM board_ops WHERE board_id=$1`, ev.board); err != nil {
+				log.Printf("pg clear %s: %v", ev.board, err)
+			}
+			return
+		}
+		boards = append(boards, ev.board)
+		ops = append(ops, string(ev.op))
+		if len(ops) >= writerBatch {
+			flush()
+		}
+	}
+
+	defer close(p.done)
 	for {
 		select {
 		case ev := <-p.ch:
-			if ev.clear {
-				flush() // apply pending draws before wiping
-				if _, err := p.pool.Exec(p.ctx, `DELETE FROM board_ops WHERE board_id=$1`, ev.board); err != nil {
-					log.Printf("pg clear %s: %v", ev.board, err)
-				}
-				continue
-			}
-			boards = append(boards, ev.board)
-			ops = append(ops, string(ev.op))
-			if len(ops) >= writerBatch {
-				flush()
-			}
+			apply(ev)
 		case <-ticker.C:
 			flush()
+		case <-p.stop:
+			// Shutdown: write everything already queued, then exit.
+			for {
+				select {
+				case ev := <-p.ch:
+					apply(ev)
+				default:
+					flush()
+					return
+				}
+			}
 		}
 	}
 }
@@ -151,5 +178,17 @@ func (p *PostgresRecorder) Catchup(boardID string) [][]byte {
 	return out
 }
 
-// Close releases the connection pool.
-func (p *PostgresRecorder) Close() { p.pool.Close() }
+// Close flushes every op already queued, waiting up to ctx's deadline, then
+// releases the connection pool. Call it after the WebSocket clients are closed,
+// so nothing new is being recorded.
+func (p *PostgresRecorder) Close(ctx context.Context) error {
+	p.stopOnce.Do(func() { close(p.stop) })
+	var err error
+	select {
+	case <-p.done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	p.pool.Close()
+	return err
+}
