@@ -90,7 +90,7 @@ func TestServeWSPerIPCap(t *testing.T) {
 }
 
 func TestAdmitRateLimitsCursorsSeparately(t *testing.T) {
-	c := &Client{}
+	c := &Client{id: "a"}
 	c.cursors = httpx.NewBucket(cursorRate, cursorBurst)
 	c.durable = httpx.NewBucket(durableRate, durableBurst)
 	now := time.Now()

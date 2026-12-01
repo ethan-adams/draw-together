@@ -93,6 +93,32 @@ export interface CursorMsg {
 
 export type ServerMsg = HelloMsg | AddMsg | EraseMsg | ClearMsg | CursorMsg;
 
+// The canvas redraws every stored object on every frame and reads these fields
+// without checking them. The server validates what it relays (see
+// internal/protocol/validate.go); this is the same check on the way in, so an
+// object stored before that validation cannot stop a board from drawing.
+const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+export function isSceneObject(o: unknown): o is SceneObject {
+  if (typeof o !== 'object' || o === null) return false;
+  const v = o as Record<string, unknown>;
+  if (typeof v.id !== 'string' || v.id === '') return false;
+  switch (v.kind) {
+    case 'stroke':
+      return (
+        Array.isArray(v.points) &&
+        v.points.every((p) => typeof p === 'object' && p !== null && num((p as Point).x) && num((p as Point).y))
+      );
+    case 'text':
+      return typeof v.text === 'string';
+    case 'shape':
+      return v.text === undefined || typeof v.text === 'string';
+    case 'connector':
+      return true;
+    default:
+      return false;
+  }
+}
+
 // The default "ink" is a theme-adaptive sentinel: objects drawn with it store
 // the string 'ink', and each client renders it in its own theme's foreground,
 // so the default is always readable, for every collaborator, whatever theme

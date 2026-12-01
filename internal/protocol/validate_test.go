@@ -58,6 +58,52 @@ func TestValidateRejects(t *testing.T) {
 	}
 }
 
+// Each of these was accepted, stored, and replayed to every visitor. The web
+// client reads the missing or mistyped field on every frame, so the board
+// stopped drawing for everyone.
+func TestValidateRejectsObjectsTheCanvasCannotDraw(t *testing.T) {
+	cases := []string{
+		`{"type":"add","obj":{"id":"a","kind":"text"}}`,
+		`{"type":"add","obj":{"id":"a","kind":"text","text":null}}`,
+		`{"type":"add","obj":{"id":"a","kind":"text","text":7}}`,
+		`{"type":"add","obj":{"id":"a","kind":"stroke"}}`,
+		`{"type":"add","obj":{"id":"a","kind":"stroke","points":null}}`,
+		`{"type":"add","obj":{"id":"a","kind":"stroke","points":[null,null]}}`,
+		`{"type":"add","obj":{"id":"a","kind":"stroke","points":[{"x":1},{"y":2}]}}`,
+		`{"type":"add","obj":{"id":"a","kind":"stroke","points":[{"x":"1","y":"2"}]}}`,
+		`{"type":"add","obj":{"id":"a","kind":"stroke","points":{"length":2}}}`,
+		`{"type":"add","obj":{"id":"a","kind":"shape","text":{"split":1}}}`,
+		`{"type":"add","obj":{"id":"a","kind":"shape","x":"left"}}`,
+		`{"type":"add","obj":{"id":"a","kind":"connector","from":"s1"}}`,
+	}
+	for _, msg := range cases {
+		if _, err := Validate([]byte(msg)); err == nil {
+			t.Errorf("accepted %s", msg)
+		}
+	}
+}
+
+// Postgres jsonb refuses a NUL escape and invalid UTF-8. One such op used to
+// fail the whole batch insert it shared with other boards' ops.
+func TestValidateRejectsWhatPostgresCannotStore(t *testing.T) {
+	cases := []string{
+		`{"type":"draw","x":"\u0000"}`,
+		"{\"type\":\"draw\",\"x\":\"\xff\xfe\"}",
+	}
+	for _, msg := range cases {
+		if _, err := Validate([]byte(msg)); err == nil {
+			t.Errorf("accepted %q", msg)
+		}
+	}
+}
+
+func TestInspectReportsTheClaimedClientID(t *testing.T) {
+	_, id, err := Inspect([]byte(`{"type":"cursor","clientId":"abc","x":1,"y":2}`))
+	if err != nil || id != "abc" {
+		t.Fatalf("got id %q, err %v", id, err)
+	}
+}
+
 func TestValidBoardID(t *testing.T) {
 	for _, id := range []string{"default", "system-design-auth-33e0bba2", "scratch-a1b2c3", "room_7"} {
 		if !ValidBoardID(id) {
