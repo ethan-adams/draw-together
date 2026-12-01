@@ -49,8 +49,11 @@ named Docker volumes, and every service restarts on its own.
 
 The compose file runs the gateways with `DRAW_ENV=production` (no GraphQL
 introspection or playground), `TRUST_PROXY=true` (per-IP limits read the
-address Caddy forwards), `ALLOWED_ORIGINS=https://$DRAW_DOMAIN`, and at most 50
-sockets per client IP. `ADMIN_TOKEN` from `.env` guards `deleteBoard`; leave it
+address Caddy forwards), `ALLOWED_ORIGINS=https://$DRAW_DOMAIN`, at most 50
+sockets per client IP and 2000 per gateway (`MAX_CONNS`), and at most 1 GiB of
+stored drawing history (`MAX_STORE_MB`). Every container has a memory and
+process ceiling so the stack cannot starve other things on the same box; the
+defaults and how to change them are in `.env.example`. `ADMIN_TOKEN` from `.env` guards `deleteBoard`; leave it
 empty and nobody can delete boards. See [SECURITY.md](../../SECURITY.md).
 
 ## What's running

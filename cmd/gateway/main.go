@@ -14,6 +14,10 @@
 //	TRUST_PROXY       "true" behind Caddy: read the client IP from
 //	                  X-Forwarded-For for per-IP limits
 //	MAX_CONNS_PER_IP  cap on concurrent sockets per client IP (0 = no cap)
+//	MAX_CONNS         cap on concurrent sockets on this node, all clients
+//	                  together (default 10000, 0 = no cap)
+//	MAX_STORE_MB      cap on stored drawing history, all boards together, in
+//	                  MiB (default 1024)
 //	ADMIN_TOKEN       bearer token for deleteBoard; unset disables deletion
 //	DRAW_ENV          "production" turns off GraphQL introspection and the
 //	                  playground
@@ -23,6 +27,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -56,13 +61,11 @@ func main() {
 	h.NodeName = nodeName()
 	h.TrustProxy = trustProxy
 	h.CheckOrigin = httpx.OriginChecker(httpx.SplitList(os.Getenv("ALLOWED_ORIGINS")))
-	if v := os.Getenv("MAX_CONNS_PER_IP"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			log.Fatalf("MAX_CONNS_PER_IP must be a whole number, got %q", v)
-		}
-		h.MaxConnsPerIP = n
-	}
+	h.MaxConnsPerIP = envInt("MAX_CONNS_PER_IP", 0, 0)
+	h.MaxConns = envInt("MAX_CONNS", 10000, 0)
+
+	limits := store.DefaultLimits()
+	limits.MaxTotalBytes = int64(envInt("MAX_STORE_MB", int(limits.MaxTotalBytes>>20), 1)) << 20
 
 	// Fan-out: Redis across nodes, or in-process for a single node.
 	var rb *hub.RedisBroadcaster
@@ -88,11 +91,13 @@ func main() {
 		if err != nil {
 			log.Fatalf("postgres unavailable: %v", err)
 		}
+		pg.SetLimits(limits)
 		h.SetRecorder(pg)
 		registry = pg
 		log.Printf("persistence: postgres (shared catch-up)")
 	} else {
 		mem := store.NewMemory()
+		mem.SetLimits(limits)
 		h.SetRecorder(mem)
 		registry = mem
 		log.Printf("persistence: in-memory (single-node catch-up)")
@@ -165,6 +170,28 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envInt reads a whole number of at least min from the environment, or returns
+// fallback when the variable is unset. Anything else stops the process: a
+// limit that quietly fell back to "no limit" would be worse than not starting.
+func envInt(key string, fallback, min int) int {
+	n, err := parseLimit(os.Getenv(key), fallback, min)
+	if err != nil {
+		log.Fatalf("%s %v", key, err)
+	}
+	return n
+}
+
+func parseLimit(v string, fallback, min int) (int, error) {
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < min {
+		return 0, fmt.Errorf("must be a whole number of at least %d, got %q", min, v)
+	}
+	return n, nil
 }
 
 // nodeName is a short human label for this process, used in the hello message.

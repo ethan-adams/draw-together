@@ -49,12 +49,17 @@ cd "$APP_DIR/deploy/prod"
 
 if [ ! -f .env ]; then
 	echo "==> Generating .env"
-	cat > .env <<EOF
+	# The file holds the database password and the admin token: owner only.
+	(
+		umask 077
+		cat > .env <<EOF
 DRAW_DOMAIN=${DRAW_DOMAIN}
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 ADMIN_TOKEN=$(openssl rand -hex 24)
 EOF
+	)
 fi
+chmod 600 .env
 
 echo "==> Building + starting the stack"
 docker compose --env-file .env up -d --build

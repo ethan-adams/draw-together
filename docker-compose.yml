@@ -8,6 +8,10 @@
 #
 # Prefer to pin a window to a specific node? Hit http://localhost:8081 (gw1) or
 # http://localhost:8082 (gw2) directly.
+#
+# Every port is published on 127.0.0.1 only. This stack is for one machine: it
+# uses a fixed database password, a Redis with none, and gateways that trust
+# X-Forwarded-For from whoever connects. Use deploy/prod to put it on a network.
 name: draw
 
 x-gateway-env: &gateway-env
@@ -19,8 +23,9 @@ x-gateway-env: &gateway-env
 services:
   redis:
     image: redis:7-alpine
+    # Local only: this Redis has no password.
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   postgres:
     image: postgres:16-alpine
@@ -46,7 +51,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8081:8080"
 
   gw2:
     build: .
@@ -59,12 +64,12 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "8082:8080"
+      - "127.0.0.1:8082:8080"
 
   lb:
     image: caddy:2-alpine
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:
