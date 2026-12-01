@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"time"
@@ -39,6 +40,22 @@ const (
 	durableUnit  = 16 << 10
 )
 
+// Inbound byte budget, per connection, charged before a message is parsed.
+// The two limits above only drop messages, and a dropped message has already
+// been read and decoded, so on their own they let a client keep the server
+// busy with junk forever. A connection that goes over this budget is closed.
+//
+// Each message costs its size plus a flat inboundOverhead, so a stream of
+// empty frames runs out too. The burst fits a few of the largest strokes; the
+// rate is well above what the durable limit lets through.
+const (
+	inboundRate     = 256 << 10
+	inboundBurst    = 2 << 20
+	inboundOverhead = 128
+)
+
+var errForgedCursor = errors.New("cursor names another client")
+
 // Client is one WebSocket connection bound to a single board.
 type Client struct {
 	id      string
@@ -47,7 +64,9 @@ type Client struct {
 	hub     *Hub
 	conn    *websocket.Conn
 	send    chan []byte
+	done    chan struct{} // closed when writePump exits
 
+	inbound *httpx.Bucket
 	cursors *httpx.Bucket
 	durable *httpx.Bucket
 	limited int // messages dropped by a rate limit
@@ -66,9 +85,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := httpx.ClientIP(r, h.TrustProxy)
-	if !h.reserveIP(ip) {
-		http.Error(w, "too many connections", http.StatusTooManyRequests)
+	ip := httpx.LimitKey(httpx.ClientIP(r, h.TrustProxy))
+	if status := h.reserveIP(ip); status != 0 {
+		http.Error(w, "too many connections", status)
 		return
 	}
 
@@ -90,6 +109,8 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		hub:     h,
 		conn:    conn,
 		send:    make(chan []byte, sendBuffer),
+		done:    make(chan struct{}),
+		inbound: httpx.NewBucket(inboundRate, inboundBurst),
 		cursors: httpx.NewBucket(cursorRate, cursorBurst),
 		durable: httpx.NewBucket(durableRate, durableBurst),
 	}
@@ -110,11 +131,20 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	c.send <- hello
 
 	// Replay the current board so a late joiner, on any node, sees the drawing
-	// immediately instead of a blank canvas.
+	// immediately instead of a blank canvas. The writer stops when the client
+	// goes away or stops reading; give up then, or this send would block for
+	// good and the client would never be removed.
+replay:
 	for _, op := range h.Catchup(c.boardID) {
-		c.send <- op
+		select {
+		case c.send <- op:
+		case <-c.done:
+			break replay
+		}
 	}
 
+	// Always start the reader: it is what removes the client when the socket
+	// ends, including a socket the writer has already closed.
 	go c.readPump()
 }
 
@@ -143,7 +173,13 @@ func (c *Client) readPump() {
 		if err != nil {
 			return
 		}
-		if c.admit(msg, time.Now()) {
+		now := time.Now()
+		if !c.inbound.Allow(now, float64(len(msg)+inboundOverhead)) {
+			log.Printf("client %s on %s: closed, sent too much data", c.id, c.boardID)
+			c.closeWith(websocket.ClosePolicyViolation, "too much data")
+			return
+		}
+		if c.admit(msg, now) {
 			c.hub.Publish(c.boardID, c.id, msg)
 		}
 	}
@@ -153,7 +189,12 @@ func (c *Client) readPump() {
 // fails either check is dropped without closing the socket, the same
 // best-effort stance as delivery.
 func (c *Client) admit(msg []byte, now time.Time) bool {
-	kind, err := protocol.Validate(msg)
+	kind, clientID, err := protocol.Inspect(msg)
+	// A cursor names its sender, and peers show one collaborator per name.
+	// It may only name this connection (or nobody, before hello arrives).
+	if err == nil && kind == protocol.Transient && clientID != "" && clientID != c.id {
+		err = errForgedCursor
+	}
 	if err != nil {
 		c.invalid++
 		return false
@@ -177,6 +218,7 @@ func (c *Client) writePump() {
 	defer func() {
 		ticker.Stop()
 		_ = c.conn.Close()
+		close(c.done)
 	}()
 
 	for {
@@ -202,7 +244,12 @@ func (c *Client) writePump() {
 // closeGoingAway sends a "going away" close frame and closes the socket, which
 // ends both pumps. WriteControl is safe to call alongside writePump.
 func (c *Client) closeGoingAway() {
-	msg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "server restarting")
+	c.closeWith(websocket.CloseGoingAway, "server restarting")
+}
+
+// closeWith sends a close frame with code and reason, then closes the socket.
+func (c *Client) closeWith(code int, reason string) {
+	msg := websocket.FormatCloseMessage(code, reason)
 	_ = c.conn.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second))
 	_ = c.conn.Close()
 }

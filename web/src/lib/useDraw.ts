@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { SceneObject, ServerMsg, randomColor, randomName } from './protocol';
+import { SceneObject, ServerMsg, isSceneObject, randomColor, randomName } from './protocol';
 
 export type Status = 'connecting' | 'live' | 'reconnecting';
 
@@ -75,10 +75,10 @@ export function useDraw({ board, onAdd, onErase, onClear }: Options) {
             setNode(m.node);
             break;
           case 'add':
-            onAddRef.current(m.obj);
+            if (isSceneObject(m.obj)) onAddRef.current(m.obj);
             break;
           case 'erase':
-            onEraseRef.current(m.ids);
+            if (Array.isArray(m.ids)) onEraseRef.current(m.ids);
             break;
           case 'clear':
             onClearRef.current();

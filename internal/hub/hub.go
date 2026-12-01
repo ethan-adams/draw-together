@@ -52,12 +52,18 @@ type Hub struct {
 	// TrustProxy makes ClientIP read X-Forwarded-For (set it only behind a
 	// proxy that sets that header, such as the bundled Caddy).
 	TrustProxy bool
-	// MaxConnsPerIP caps concurrent sockets from one client IP. 0 means no cap.
+	// MaxConnsPerIP caps concurrent sockets from one client IP (one /64 for
+	// IPv6, see httpx.LimitKey). 0 means no cap.
 	MaxConnsPerIP int
+	// MaxConns caps concurrent sockets on this node, whatever their address,
+	// so many addresses together cannot use up memory and file descriptors.
+	// 0 means no cap.
+	MaxConns int
 
 	mu     sync.RWMutex
 	boards map[string]map[*Client]struct{}
 	perIP  map[string]int
+	conns  int            // sockets counted by reserveIP, all addresses
 	pumps  sync.WaitGroup // running readPumps, so shutdown can wait for them
 	b      Broadcaster
 	rec    Recorder
@@ -151,21 +157,27 @@ func (h *Hub) DeliverLocal(boardID, senderID string, payload []byte) {
 	}
 }
 
-// reserveIP counts one more socket for ip, or reports false if that would go
-// over MaxConnsPerIP. Every true result must be paired with releaseIP.
-func (h *Hub) reserveIP(ip string) bool {
+// reserveIP counts one more socket for ip. It returns an HTTP status instead
+// (429 or 503) if that would go over MaxConnsPerIP or MaxConns, and 0 when the
+// socket is counted. Every 0 result must be paired with releaseIP.
+func (h *Hub) reserveIP(ip string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.MaxConns > 0 && h.conns >= h.MaxConns {
+		return http.StatusServiceUnavailable
+	}
 	if h.MaxConnsPerIP > 0 && h.perIP[ip] >= h.MaxConnsPerIP {
-		return false
+		return http.StatusTooManyRequests
 	}
 	h.perIP[ip]++
-	return true
+	h.conns++
+	return 0
 }
 
 func (h *Hub) releaseIP(ip string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.conns--
 	if h.perIP[ip] <= 1 {
 		delete(h.perIP, ip)
 	} else {

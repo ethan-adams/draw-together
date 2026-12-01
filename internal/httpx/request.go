@@ -3,6 +3,7 @@ package httpx
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -28,6 +29,26 @@ func ClientIP(r *http.Request, trustProxy bool) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// LimitKey turns a client address into the key that per-client limits count
+// against. An IPv4 address is its own key. An IPv6 address is cut to its /64,
+// because one customer line gets a whole /64 (or more) and can pick a fresh
+// address for every request. Text that is not an IP address is returned as is.
+func LimitKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String()
+	}
+	p, err := addr.Prefix(64)
+	if err != nil {
+		return addr.String()
+	}
+	return p.String()
 }
 
 // OriginChecker returns a WebSocket CheckOrigin function. A request is allowed

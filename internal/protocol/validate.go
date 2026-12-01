@@ -7,9 +7,11 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"regexp"
+	"unicode/utf8"
 )
 
 // Limits on a single message. MaxMessageBytes is enforced by the WebSocket
@@ -54,16 +56,38 @@ type message struct {
 	Color    string   `json:"color"`
 }
 
+// object lists every field the web client reads from a scene object, with the
+// type the client expects. A field of the wrong type fails decoding, so peers
+// never receive, say, a number where the canvas calls a string method. The
+// canvas redraws from stored objects on every frame, so one such object would
+// stop the board from drawing for everyone who opens it.
 type object struct {
-	ID     string            `json:"id"`
-	Kind   string            `json:"kind"`
-	Shape  string            `json:"shape"`
-	Color  string            `json:"color"`
-	Fill   string            `json:"fill"`
-	Text   string            `json:"text"`
-	Points []json.RawMessage `json:"points"`
-	From   *endRef           `json:"from"`
-	To     *endRef           `json:"to"`
+	ID     string   `json:"id"`
+	Kind   string   `json:"kind"`
+	Shape  string   `json:"shape"`
+	Color  string   `json:"color"`
+	Fill   string   `json:"fill"`
+	Text   *string  `json:"text"`
+	Points []point  `json:"points"`
+	From   *endRef  `json:"from"`
+	To     *endRef  `json:"to"`
+	X      *float64 `json:"x"`
+	Y      *float64 `json:"y"`
+	W      *float64 `json:"w"`
+	H      *float64 `json:"h"`
+	X1     *float64 `json:"x1"`
+	Y1     *float64 `json:"y1"`
+	X2     *float64 `json:"x2"`
+	Y2     *float64 `json:"y2"`
+	Width  *float64 `json:"width"`
+	Size   *float64 `json:"size"`
+	Z      *float64 `json:"z"`
+	Arrow  *bool    `json:"arrow"`
+}
+
+type point struct {
+	X *float64 `json:"x"`
+	Y *float64 `json:"y"`
 }
 
 type endRef struct {
@@ -72,6 +96,8 @@ type endRef struct {
 
 var (
 	errNotJSON   = errors.New("not a JSON object")
+	errNotText   = errors.New("not valid UTF-8, or has a NUL escape")
+	errShape     = errors.New("object is missing a field its kind needs")
 	errType      = errors.New("unknown message type")
 	errObject    = errors.New("add needs an object with an id and a known kind")
 	errTooLong   = errors.New("a field is too long")
@@ -79,44 +105,60 @@ var (
 	errEraseNone = errors.New("erase needs at least one id")
 )
 
+// nulEscape is how JSON spells a NUL character inside a string.
+var nulEscape = []byte(`\u0000`)
+
 // Validate checks one inbound message and reports its Kind.
 func Validate(payload []byte) (Kind, error) {
+	kind, _, err := Inspect(payload)
+	return kind, err
+}
+
+// Inspect checks one inbound message. It reports its Kind and the client id
+// the message claims to come from ("" if it names none).
+func Inspect(payload []byte) (Kind, string, error) {
+	// Postgres stores ops as jsonb, which refuses both of these. Go's decoder
+	// accepts them, so without this check they would be relayed and then fail
+	// to store.
+	if !utf8.Valid(payload) || bytes.Contains(payload, nulEscape) {
+		return 0, "", errNotText
+	}
 	var m message
 	if err := json.Unmarshal(payload, &m); err != nil {
-		return 0, errNotJSON
+		return 0, "", errNotJSON
 	}
 	if len(m.ClientID) > MaxIDLen {
-		return 0, errTooLong
+		return 0, "", errTooLong
 	}
 	switch m.Type {
 	case "cursor":
 		if len(m.Name) > MaxShortLen || len(m.Color) > MaxShortLen {
-			return 0, errTooLong
+			return 0, "", errTooLong
 		}
-		return Transient, nil
+		return Transient, m.ClientID, nil
 	case "add":
-		return Durable, validObject(m.Obj)
+		return Durable, m.ClientID, validObject(m.Obj)
 	case "erase":
 		if len(m.IDs) == 0 {
-			return 0, errEraseNone
+			return 0, "", errEraseNone
 		}
 		if len(m.IDs) > MaxEraseIDs {
-			return 0, errTooMany
+			return 0, "", errTooMany
 		}
 		for _, id := range m.IDs {
 			if id == "" || len(id) > MaxIDLen {
-				return 0, errTooLong
+				return 0, "", errTooLong
 			}
 		}
-		return Durable, nil
+		return Durable, m.ClientID, nil
 	case "clear":
-		return Durable, nil
+		return Durable, m.ClientID, nil
 	case "draw":
 		// Legacy single stroke segment. The load test and the cross-node
 		// check scripts still send it; its size is bounded by the read limit.
-		return Durable, nil
+		return Durable, m.ClientID, nil
 	}
-	return 0, errType
+	return 0, "", errType
 }
 
 func validObject(o *object) error {
@@ -129,7 +171,7 @@ func validObject(o *object) error {
 		return errObject
 	}
 	if len(o.ID) > MaxIDLen || len(o.Shape) > MaxShortLen || len(o.Color) > MaxShortLen ||
-		len(o.Fill) > MaxShortLen || len(o.Text) > MaxTextLen {
+		len(o.Fill) > MaxShortLen || (o.Text != nil && len(*o.Text) > MaxTextLen) {
 		return errTooLong
 	}
 	if (o.From != nil && len(o.From.ID) > MaxIDLen) || (o.To != nil && len(o.To.ID) > MaxIDLen) {
@@ -137,6 +179,23 @@ func validObject(o *object) error {
 	}
 	if len(o.Points) > MaxPoints {
 		return errTooMany
+	}
+	// The fields the canvas reads without checking: a stroke's point list and
+	// each point's coordinates, and a text object's string.
+	switch o.Kind {
+	case "stroke":
+		if o.Points == nil {
+			return errShape
+		}
+	case "text":
+		if o.Text == nil {
+			return errShape
+		}
+	}
+	for _, p := range o.Points {
+		if p.X == nil || p.Y == nil {
+			return errShape
+		}
 	}
 	return nil
 }
