@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -23,14 +25,24 @@ const (
 // overload the queue sheds rather than blocking a client: a dropped stroke is
 // corrected by the next one, same best-effort stance as delivery.
 type PostgresRecorder struct {
-	pool *pgxpool.Pool
-	ctx  context.Context
-	ch   chan pgEvent
+	pool   *pgxpool.Pool
+	db     execer // what the writer writes through: pool, or a fake in tests
+	ctx    context.Context
+	ch     chan pgEvent
+	limits Limits
 
 	stopOnce sync.Once
 	stop     chan struct{} // closed by Close: drain the queue and exit
 	done     chan struct{} // closed by the writer once the queue is flushed
 }
+
+// execer is the one pgxpool.Pool method the background writer needs.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// SetLimits replaces the size limits. Call once at startup, before serving.
+func (p *PostgresRecorder) SetLimits(l Limits) { p.limits = l }
 
 type pgEvent struct {
 	board string
@@ -48,15 +60,95 @@ func NewPostgres(ctx context.Context, dsn string) (*PostgresRecorder, error) {
 		pool.Close()
 		return nil, err
 	}
-	p := &PostgresRecorder{
-		pool: pool,
-		ctx:  ctx,
-		ch:   make(chan pgEvent, writerQueue),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
-	}
+	p := newRecorder(ctx, pool)
+	p.pool = pool
 	go p.writer()
 	return p, nil
+}
+
+func newRecorder(ctx context.Context, db execer) *PostgresRecorder {
+	return &PostgresRecorder{
+		db:     db,
+		ctx:    ctx,
+		ch:     make(chan pgEvent, writerQueue),
+		limits: DefaultLimits(),
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+}
+
+// The total across all boards lives in board_usage under this id. It can
+// never clash with a real board: board ids are never empty.
+const totalUsageID = ""
+
+// insertSQL stores a batch of ops and keeps board_usage in step, in one
+// statement. $1 and $2 are parallel arrays (board id, op). An op is kept only
+// while its board stays within $3 ops and $4 bytes and all boards together
+// stay within $5 bytes; the rest of the batch is skipped.
+const insertSQL = `
+WITH incoming AS (
+    SELECT b, o, n, octet_length(o) + $6::bigint AS cost
+    FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS t(b, o, n)
+), ranked AS (
+    SELECT i.b, i.o, i.n, i.cost,
+           COALESCE(u.ops, 0) + row_number() OVER (PARTITION BY i.b ORDER BY i.n) AS board_ops_after,
+           COALESCE(u.bytes, 0) + sum(i.cost) OVER (PARTITION BY i.b ORDER BY i.n) AS board_bytes_after,
+           COALESCE((SELECT bytes FROM board_usage WHERE board_id = ''), 0)
+               + sum(i.cost) OVER (ORDER BY i.n) AS total_bytes_after
+    FROM incoming i
+    LEFT JOIN board_usage u ON u.board_id = i.b
+), kept AS (
+    SELECT b, o, n, cost FROM ranked
+    WHERE board_ops_after <= $3 AND board_bytes_after <= $4 AND total_bytes_after <= $5
+), stored AS (
+    INSERT INTO board_ops (board_id, op)
+    SELECT b, o::jsonb FROM kept ORDER BY n
+)
+INSERT INTO board_usage (board_id, ops, bytes)
+SELECT b, count(*), sum(cost) FROM kept GROUP BY b
+UNION ALL
+SELECT '', count(*), COALESCE(sum(cost), 0) FROM kept HAVING count(*) > 0
+ON CONFLICT (board_id) DO UPDATE
+SET ops = board_usage.ops + EXCLUDED.ops, bytes = board_usage.bytes + EXCLUDED.bytes`
+
+// clearSQL deletes a board's ops and gives its space back to the total.
+const clearSQL = `
+WITH gone AS (
+    DELETE FROM board_usage WHERE board_id = $1 AND board_id <> '' RETURNING ops, bytes
+), wiped AS (
+    DELETE FROM board_ops WHERE board_id = $1
+)
+UPDATE board_usage t SET ops = t.ops - gone.ops, bytes = t.bytes - gone.bytes
+FROM gone WHERE t.board_id = ''`
+
+// backfillSQL fills board_usage from an op log that predates it. It does
+// nothing once the table has any row.
+const backfillSQL = `
+WITH per AS (
+    INSERT INTO board_usage (board_id, ops, bytes)
+    SELECT board_id, count(*), sum(octet_length(op::text) + $1::bigint)
+    FROM board_ops
+    WHERE NOT EXISTS (SELECT 1 FROM board_usage)
+    GROUP BY board_id
+    ON CONFLICT (board_id) DO NOTHING
+    RETURNING ops, bytes
+)
+INSERT INTO board_usage (board_id, ops, bytes)
+SELECT '', COALESCE(sum(ops), 0), COALESCE(sum(bytes), 0) FROM per
+ON CONFLICT (board_id) DO NOTHING`
+
+// insert stores one batch (see insertSQL).
+func (p *PostgresRecorder) insert(boards, ops []string) error {
+	_, err := p.db.Exec(p.ctx, insertSQL, boards, ops,
+		p.limits.MaxBoardOps, p.limits.MaxBoardBytes, p.limits.MaxTotalBytes, int64(opOverhead))
+	return err
+}
+
+// rejectedByServer reports whether Postgres itself refused the statement (bad
+// data, for one), as opposed to the connection failing.
+func rejectedByServer(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr)
 }
 
 func ensureSchema(ctx context.Context, pool *pgxpool.Pool) error {
@@ -72,15 +164,24 @@ CREATE TABLE IF NOT EXISTS boards (
     id         text PRIMARY KEY,
     title      text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS board_usage (
+    board_id text   PRIMARY KEY,
+    ops      bigint NOT NULL,
+    bytes    bigint NOT NULL
 );`
 	// Nodes start together and may race on CREATE; retry a couple of times.
 	var err error
 	for i := 0; i < 3; i++ {
 		if _, err = pool.Exec(ctx, ddl); err == nil {
-			return nil
+			break
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
+	if err != nil {
+		return err
+	}
+	_, err = pool.Exec(ctx, backfillSQL, int64(opOverhead))
 	return err
 }
 
@@ -111,11 +212,19 @@ func (p *PostgresRecorder) writer() {
 		if len(ops) == 0 {
 			return
 		}
-		_, err := p.pool.Exec(p.ctx,
-			`INSERT INTO board_ops (board_id, op)
-			 SELECT unnest($1::text[]), unnest($2::text[])::jsonb`,
-			boards, ops)
-		if err != nil {
+		err := p.insert(boards, ops)
+		if err != nil && len(ops) > 1 && rejectedByServer(err) {
+			// Postgres refused something in the batch, such as an op it
+			// cannot store as jsonb. The batch mixes ops from every board,
+			// so store them one at a time and lose only the bad ones.
+			lost := 0
+			for i := range ops {
+				if p.insert(boards[i:i+1], ops[i:i+1]) != nil {
+					lost++
+				}
+			}
+			log.Printf("pg flush: batch of %d refused (%v); stored one by one, lost %d", len(ops), err, lost)
+		} else if err != nil {
 			log.Printf("pg flush (%d ops): %v", len(ops), err)
 		}
 		boards, ops = boards[:0], ops[:0]
@@ -124,7 +233,7 @@ func (p *PostgresRecorder) writer() {
 	apply := func(ev pgEvent) {
 		if ev.clear {
 			flush() // apply pending draws before wiping
-			if _, err := p.pool.Exec(p.ctx, `DELETE FROM board_ops WHERE board_id=$1`, ev.board); err != nil {
+			if _, err := p.db.Exec(p.ctx, clearSQL, ev.board); err != nil {
 				log.Printf("pg clear %s: %v", ev.board, err)
 			}
 			return
@@ -189,6 +298,8 @@ func (p *PostgresRecorder) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
-	p.pool.Close()
+	if p.pool != nil {
+		p.pool.Close()
+	}
 	return err
 }
