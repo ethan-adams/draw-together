@@ -28,6 +28,7 @@ func (r *mutationResolver) CreateBoard(ctx context.Context, title string) (*Boar
 	if err != nil {
 		return nil, err
 	}
+	r.forgetList()
 	return toBoard(b), nil
 }
 
@@ -39,12 +40,13 @@ func (r *mutationResolver) DeleteBoard(ctx context.Context, id string) (bool, er
 	if err := r.Reg.DeleteBoard(ctx, id); err != nil {
 		return false, err
 	}
+	r.forgetList()
 	return true, nil
 }
 
 // Boards is the resolver for the boards field.
 func (r *queryResolver) Boards(ctx context.Context) ([]*Board, error) {
-	bs, err := r.Reg.ListBoards(ctx)
+	bs, err := r.listBoards(ctx)
 	if err != nil {
 		return nil, err
 	}
