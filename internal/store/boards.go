@@ -80,7 +80,7 @@ func (m *MemoryRecorder) CreateBoard(_ context.Context, title string) (BoardInfo
 func (m *MemoryRecorder) DeleteBoard(_ context.Context, id string) error {
 	m.mu.Lock()
 	delete(m.boards, id)
-	delete(m.ops, id)
+	m.dropLocked(id)
 	m.mu.Unlock()
 	return nil
 }
@@ -105,6 +105,9 @@ func (m *MemoryRecorder) ListBoards(_ context.Context) ([]BoardInfo, error) {
 		out = append(out, bi)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > maxListedBoards {
+		out = out[:maxListedBoards]
+	}
 	return out, nil
 }
 
@@ -145,24 +148,32 @@ func (p *PostgresRecorder) DeleteBoard(ctx context.Context, id string) error {
 	if _, err := p.pool.Exec(ctx, `DELETE FROM boards WHERE id = $1`, id); err != nil {
 		return err
 	}
-	_, err := p.pool.Exec(ctx, `DELETE FROM board_ops WHERE board_id = $1`, id)
+	_, err := p.pool.Exec(ctx, clearSQL, id)
 	return err
 }
 
-// board list/get share this projection: each board left-joined to cheap
-// per-board stats (distinct objects added, last activity) from the op log.
+// board list/get share this projection: each board joined to per-board stats
+// (distinct objects added, last activity) read from that board's own ops. The
+// stats are computed only for the boards selected, never for the whole op
+// log, and the list is capped, so one request cannot make Postgres read every
+// op ever stored.
 const boardSelect = `
 SELECT b.id, b.title, b.created_at,
        COALESCE(a.objs, 0) AS objs,
        a.last_active
-FROM boards b
-LEFT JOIN (
-    SELECT board_id,
-           count(DISTINCT op->'obj'->>'id') FILTER (WHERE op->>'type' = 'add') AS objs,
+FROM (%s) b
+LEFT JOIN LATERAL (
+    SELECT count(DISTINCT op->'obj'->>'id') FILTER (WHERE op->>'type' = 'add') AS objs,
            max(created_at) AS last_active
     FROM board_ops
-    GROUP BY board_id
-) a ON a.board_id = b.id`
+    WHERE board_id = b.id
+) a ON true`
+
+var (
+	boardGetSQL  = fmt.Sprintf(boardSelect, `SELECT * FROM boards WHERE id = $1`)
+	boardListSQL = fmt.Sprintf(boardSelect, `SELECT * FROM boards ORDER BY created_at DESC LIMIT $1`) +
+		` ORDER BY COALESCE(a.last_active, b.created_at) DESC`
+)
 
 func scanBoard(row interface{ Scan(...any) error }) (BoardInfo, error) {
 	var bi BoardInfo
@@ -175,7 +186,7 @@ func scanBoard(row interface{ Scan(...any) error }) (BoardInfo, error) {
 }
 
 func (p *PostgresRecorder) GetBoard(ctx context.Context, id string) (*BoardInfo, error) {
-	row := p.pool.QueryRow(ctx, boardSelect+` WHERE b.id = $1`, id)
+	row := p.pool.QueryRow(ctx, boardGetSQL, id)
 	bi, err := scanBoard(row)
 	if err != nil {
 		return nil, nil // not found (or scan error) → treat as absent
@@ -184,7 +195,7 @@ func (p *PostgresRecorder) GetBoard(ctx context.Context, id string) (*BoardInfo,
 }
 
 func (p *PostgresRecorder) ListBoards(ctx context.Context) ([]BoardInfo, error) {
-	rows, err := p.pool.Query(ctx, boardSelect+` ORDER BY COALESCE(a.last_active, b.created_at) DESC`)
+	rows, err := p.pool.Query(ctx, boardListSQL, maxListedBoards)
 	if err != nil {
 		return nil, err
 	}

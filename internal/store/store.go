@@ -37,11 +37,29 @@ type MemoryRecorder struct {
 	mu     sync.Mutex
 	ops    map[string][][]byte
 	boards map[string]BoardInfo // control-plane registry (see boards.go)
+	limits Limits
+	size   map[string]int64 // bytes charged per board
+	total  int64            // bytes charged across all boards
 }
 
-// NewMemory returns an empty in-memory recorder.
+// NewMemory returns an empty in-memory recorder with DefaultLimits.
 func NewMemory() *MemoryRecorder {
-	return &MemoryRecorder{ops: make(map[string][][]byte), boards: make(map[string]BoardInfo)}
+	return &MemoryRecorder{
+		ops:    make(map[string][][]byte),
+		boards: make(map[string]BoardInfo),
+		limits: DefaultLimits(),
+		size:   make(map[string]int64),
+	}
+}
+
+// SetLimits replaces the size limits. Call once at startup, before serving.
+func (m *MemoryRecorder) SetLimits(l Limits) { m.limits = l }
+
+// dropLocked forgets a board's ops and gives its space back. Caller holds m.mu.
+func (m *MemoryRecorder) dropLocked(boardID string) {
+	m.total -= m.size[boardID]
+	delete(m.size, boardID)
+	delete(m.ops, boardID)
 }
 
 func (m *MemoryRecorder) Record(boardID string, payload []byte) {
@@ -50,12 +68,20 @@ func (m *MemoryRecorder) Record(boardID string, payload []byte) {
 		// Durable board ops, replayed in order on catch-up: "add" places an
 		// object, "erase" removes objects by id, "draw" is a legacy stroke
 		// segment. ("clear" wipes; "cursor"/"hello" are transient.)
+		cost := opCost(payload)
 		m.mu.Lock()
+		defer m.mu.Unlock()
+		if len(m.ops[boardID]) >= m.limits.MaxBoardOps ||
+			m.size[boardID]+cost > m.limits.MaxBoardBytes ||
+			m.total+cost > m.limits.MaxTotalBytes {
+			return // over a limit: not stored (see Limits)
+		}
 		m.ops[boardID] = append(m.ops[boardID], cloneBytes(payload))
-		m.mu.Unlock()
+		m.size[boardID] += cost
+		m.total += cost
 	case "clear":
 		m.mu.Lock()
-		delete(m.ops, boardID)
+		m.dropLocked(boardID)
 		m.mu.Unlock()
 	}
 }
