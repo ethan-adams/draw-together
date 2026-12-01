@@ -19,16 +19,34 @@ x-gateway-env: &gateway-env
   TRUST_PROXY: "true"               # Caddy sets X-Forwarded-For
   ALLOWED_ORIGINS: https://${DRAW_DOMAIN}
   MAX_CONNS_PER_IP: "50"
+  MAX_CONNS: ${MAX_CONNS:-2000}     # sockets per node, all clients together
+  MAX_STORE_MB: ${MAX_STORE_MB:-1024} # stored drawing history, all boards
   ADMIN_TOKEN: ${ADMIN_TOKEN:-}     # unset = nobody can delete boards
+
+# Ceilings for every container, so a flood or a leak here is stopped by Docker
+# before it takes memory or processes from whatever else this box runs. They
+# are upper bounds, not reservations. Override them in .env to fit the box.
+x-gateway-limits: &gateway-limits
+  mem_limit: ${GATEWAY_MEM_LIMIT:-512m}
+  pids_limit: 256
+  read_only: true                   # the gateway writes nothing to disk
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
 
 services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
+    pids_limit: 64
+    security_opt: ["no-new-privileges:true"]
 
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
+    pids_limit: 256
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_USER: draw
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -45,6 +63,7 @@ services:
     build:
       context: ../..
     restart: unless-stopped
+    <<: *gateway-limits
     environment:
       <<: *gateway-env
       NODE_NAME: gw1
@@ -58,6 +77,7 @@ services:
     build:
       context: ../..
     restart: unless-stopped
+    <<: *gateway-limits
     environment:
       <<: *gateway-env
       NODE_NAME: gw2
@@ -70,6 +90,9 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    mem_limit: ${CADDY_MEM_LIMIT:-256m}
+    pids_limit: 256
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "80:80"
       - "443:443"

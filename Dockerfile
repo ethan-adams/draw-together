@@ -1,8 +1,10 @@
 # 1) Build the React UI to static assets.
 FROM node:24-alpine AS web
 WORKDIR /web
-COPY web/package.json web/package-lock.json* ./
-RUN npm install
+# npm ci installs exactly what the lockfile pins (with its integrity hashes)
+# and fails if the lockfile is missing or out of step with package.json.
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
 COPY web/ ./
 RUN npm run build
 
